@@ -9,6 +9,7 @@ from aqt import mw
 from aqt.qt import (
     QAction,
     QApplication,
+    QAbstractItemView,
     QBrush,
     QColor,
     QDialog,
@@ -102,8 +103,24 @@ def _qt_resize_contents() -> Any:
     return getattr(getattr(QHeaderView, "ResizeMode", QHeaderView), "ResizeToContents")
 
 
+def _qt_resize_interactive() -> Any:
+    return getattr(getattr(QHeaderView, "ResizeMode", QHeaderView), "Interactive")
+
+
 def _qt_size_expanding() -> Any:
     return getattr(getattr(QSizePolicy, "Policy", QSizePolicy), "Expanding")
+
+
+def _qt_select_rows() -> Any:
+    return getattr(getattr(QAbstractItemView, "SelectionBehavior", QAbstractItemView), "SelectRows")
+
+
+def _qt_extended_selection() -> Any:
+    return getattr(getattr(QAbstractItemView, "SelectionMode", QAbstractItemView), "ExtendedSelection")
+
+
+def _qt_scroll_per_pixel() -> Any:
+    return getattr(getattr(QAbstractItemView, "ScrollMode", QAbstractItemView), "ScrollPerPixel")
 
 
 def _config() -> Dict[str, Any]:
@@ -367,24 +384,36 @@ class JsonImportDialog(QDialog):
         headers = list(self.context.field_names) + ["Warnings", ""]
         self.table.setHorizontalHeaderLabels(headers)
         self.table.setSizePolicy(_qt_size_expanding(), _qt_size_expanding())
+        self.table.setWordWrap(False)
+        self.table.setSelectionBehavior(_qt_select_rows())
+        self.table.setSelectionMode(_qt_extended_selection())
+        self.table.setHorizontalScrollMode(_qt_scroll_per_pixel())
         qconnect(self.table.cellChanged, self._on_cell_changed)
 
         header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(90)
+        header.setDefaultSectionSize(180)
         for idx in range(len(self.context.field_names)):
-            header.setSectionResizeMode(idx, _qt_resize_stretch())
-        header.setSectionResizeMode(len(self.context.field_names), _qt_resize_stretch())
+            header.setSectionResizeMode(idx, _qt_resize_interactive())
+            self.table.setColumnWidth(idx, 220)
+        header.setSectionResizeMode(len(self.context.field_names), _qt_resize_interactive())
+        self.table.setColumnWidth(len(self.context.field_names), 260)
         header.setSectionResizeMode(len(self.context.field_names) + 1, _qt_resize_contents())
         root.addWidget(self.table, 1)
 
         actions = QHBoxLayout()
         self.validate_button = QPushButton("Validate")
+        self.delete_selected_button = QPushButton("Delete Selected Rows")
         self.add_button = QPushButton("Add Valid Cards")
         close_button = QPushButton("Close")
         qconnect(self.validate_button.clicked, lambda: self.validate_table(show_summary=True))
+        qconnect(self.delete_selected_button.clicked, self.delete_selected_rows)
         qconnect(self.add_button.clicked, self.add_valid_cards)
         qconnect(close_button.clicked, self.close)
         actions.addStretch(1)
         actions.addWidget(self.validate_button)
+        actions.addWidget(self.delete_selected_button)
         actions.addWidget(self.add_button)
         actions.addWidget(close_button)
         root.addLayout(actions)
@@ -471,12 +500,15 @@ class JsonImportDialog(QDialog):
         self.table.insertRow(row)
 
         for col, field in enumerate(self.context.field_names):
-            item = QTableWidgetItem(parsed.values.get(field, ""))
+            value = parsed.values.get(field, "")
+            item = QTableWidgetItem(value)
+            item.setToolTip(value)
             item.setData(_qt_user_role(), field in parsed.invalid_type_fields)
             self.table.setItem(row, col, item)
 
         warnings_col = self._warnings_col()
         warning_item = QTableWidgetItem("")
+        warning_item.setToolTip("")
         warning_item.setFlags(_qt_item_enabled() | _qt_item_selectable())
         warning_item.setData(_qt_user_role(), list(parsed.permanent_errors))
         self.table.setItem(row, warnings_col, warning_item)
@@ -501,13 +533,30 @@ class JsonImportDialog(QDialog):
                 self.validate_table(show_summary=False)
                 return
 
+    def delete_selected_rows(self) -> None:
+        selected_rows = set()
+        selection_model = self.table.selectionModel()
+        if selection_model is not None:
+            selected_rows.update(index.row() for index in selection_model.selectedRows())
+        selected_rows.update(index.row() for index in self.table.selectedIndexes())
+
+        if not selected_rows:
+            showWarning("Select one or more rows to delete.")
+            return
+
+        for row in sorted(selected_rows, reverse=True):
+            self.table.removeRow(row)
+        self.validate_table(show_summary=False)
+
     def _on_cell_changed(self, row: int, col: int) -> None:
         if self._updating_table:
             return
         if 0 <= col < len(self.context.field_names):
             item = self.table.item(row, col)
-            if item and item.data(_qt_user_role()):
-                item.setData(_qt_user_role(), False)
+            if item:
+                item.setToolTip(item.text())
+                if item.data(_qt_user_role()):
+                    item.setData(_qt_user_role(), False)
             self._clear_add_failed_error(row)
         self.validate_table(show_summary=False)
 
@@ -618,7 +667,9 @@ class JsonImportDialog(QDialog):
     def _apply_row_errors(self, row: int, errors: Sequence[str]) -> None:
         warning_item = self.table.item(row, self._warnings_col())
         if warning_item:
-            warning_item.setText("\n".join(errors))
+            warning_text = "\n".join(errors)
+            warning_item.setText(warning_text)
+            warning_item.setToolTip(warning_text)
 
         color = ERROR_COLOR if errors else NORMAL_COLOR
         if errors and all("Duplicate first field within this preview." in error for error in errors):
